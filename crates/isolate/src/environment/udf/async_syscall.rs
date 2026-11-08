@@ -9,6 +9,10 @@ use anyhow::Context;
 use bytes::Bytes;
 use common::{
     audit_log_lines::AuditLogLine,
+    blind_ops::{
+        FieldOp,
+        NumericDelta,
+    },
     bootstrap_model::components::handles::FunctionHandle,
     components::{
         CanonicalizedComponentFunctionPath,
@@ -123,6 +127,7 @@ use value::{
     sha256::Sha256Digest,
     ConvexArray,
     ConvexObject,
+    FieldName,
     PendingValue,
     TableName,
     TableNamespace,
@@ -897,6 +902,8 @@ pub(super) async fn run_async_syscall_batch<RT: Runtime>(
                 "1.0/insert" => Box::pin(insert(provider, args)).await,
                 "1.0/shallowMerge" => Box::pin(shallow_merge(provider, args)).await,
                 "1.0/replace" => Box::pin(replace(provider, args)).await,
+                "1.0/stamp" => Box::pin(stamp(provider, args)).await,
+                "1.0/add" => Box::pin(add(provider, args)).await,
                 "1.0/remove" => Box::pin(remove(provider, args)).await,
                 "1.0/queryPage" => Box::pin(query_page(provider, args)).await,
                 "1.0/getTransactionMetrics" => tx_metrics(provider),
@@ -1734,6 +1741,95 @@ async fn replace<RT: Runtime>(
     Ok(serde_json::value::to_raw_value(
         &document.to_uncommitted_internal_json(),
     )?)
+}
+
+/// `db.stamp(table, id, field)`: blindly set `field` to the commit timestamp.
+#[fastrace::trace]
+#[convex_macro::instrument_future]
+async fn stamp<RT: Runtime>(
+    provider: &mut DatabaseUdfSyscallProvider<RT>,
+    args: JsonValue,
+) -> anyhow::Result<Box<RawValue>> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct StampArgs {
+        table: String,
+        id: String,
+        field: String,
+    }
+    let args = with_argument_error("db.stamp", || Ok(serde_json::from_value::<StampArgs>(args)?))?;
+    blind_write(
+        provider,
+        "db.stamp",
+        args.table,
+        args.id,
+        args.field,
+        || Ok(FieldOp::Stamp),
+    )
+    .await
+}
+
+/// `db.add(table, id, field, delta)`: blindly add `delta` to `field`.
+#[fastrace::trace]
+#[convex_macro::instrument_future]
+async fn add<RT: Runtime>(
+    provider: &mut DatabaseUdfSyscallProvider<RT>,
+    args: JsonValue,
+) -> anyhow::Result<Box<RawValue>> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct AddArgs {
+        table: String,
+        id: String,
+        field: String,
+        delta: JsonValue,
+    }
+    let args = with_argument_error("db.add", || Ok(serde_json::from_value::<AddArgs>(args)?))?;
+    let delta = args.delta;
+    blind_write(provider, "db.add", args.table, args.id, args.field, move || {
+        let delta = ConvexValue::try_from(delta).context(ArgName("delta"))?;
+        Ok(FieldOp::Add(
+            NumericDelta::try_from(delta).context(ArgName("delta"))?,
+        ))
+    })
+    .await
+}
+
+async fn blind_write<RT: Runtime>(
+    provider: &mut DatabaseUdfSyscallProvider<RT>,
+    api_name: &'static str,
+    table: String,
+    id: String,
+    field: String,
+    op: impl FnOnce() -> anyhow::Result<FieldOp>,
+) -> anyhow::Result<Box<RawValue>> {
+    let table_filter = provider.table_filter();
+    let component = provider.phase.component()?;
+    let tx = provider.phase.tx()?;
+    let (id, field, op, table_name) = with_argument_error(api_name, || {
+        let id = DeveloperDocumentId::decode(&id).context(ArgName("id"))?;
+        let actual_table_name = tx
+            .resolve_idv6(id, component.into(), table_filter)
+            .context(ArgName("id"))?;
+        check_table_name(&Some(table), &actual_table_name)?;
+        let field: FieldName = field.parse().context(ArgName("field"))?;
+        // Only top-level, non-system fields.
+        if field.starts_with('_') {
+            return Err(
+                anyhow::anyhow!("System field \"{field}\" can't be written")
+                    .context(ArgName("field")),
+            );
+        }
+        let op = op()?;
+        Ok((id, field, op, actual_table_name))
+    })?;
+
+    system_table_guard(&table_name, false)?;
+
+    UserFacingModel::new(tx, component.into())
+        .blind_write(id, field, op)
+        .await?;
+    Ok(RawValue::NULL.to_owned())
 }
 
 #[fastrace::trace]

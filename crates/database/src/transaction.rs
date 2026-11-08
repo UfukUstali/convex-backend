@@ -24,6 +24,10 @@ use common::{
             TABLES_TABLE,
         },
     },
+    blind_ops::{
+        BlindOps,
+        FieldOp,
+    },
     components::{
         ComponentId,
         ComponentPath,
@@ -104,6 +108,8 @@ use value::{
         Sha256,
         Sha256Digest,
     },
+    FieldName,
+    Namespace,
     PendingValue,
     TableNamespace,
     TableNumber,
@@ -165,6 +171,14 @@ use crate::{
     TransactionReadSize,
     SCHEMAS_TABLE,
 };
+
+/// Whether a document lookup goes into the transaction's read set.
+#[derive(Clone, Copy)]
+enum ReadTracking {
+    Record,
+    /// Only for blind writes, which the committer re-checks.
+    Untracked,
+}
 
 /// Safe default number of items to return for each list or filter operation
 /// when we're writing internal code and don't know what other value to choose.
@@ -666,12 +680,13 @@ impl<RT: Runtime> Transaction<RT> {
                     self.next_creation_time.increment()?;
                 }
             }
-            self.apply_validated_write(
+            self.apply_validated_write_inner(
                 id,
                 update
                     .old_document
                     .map(|(d, ts)| (d, WriteTimestamp::Committed(ts))),
                 update.new_document,
+                update.blind_ops,
             )?;
         }
         assert_eq!(
@@ -817,6 +832,124 @@ impl<RT: Runtime> Transaction<RT> {
 
         self.apply_validated_write(document.id(), Some((document.clone(), ts)), None)?;
         Ok(document)
+    }
+
+    /// Stage a blind write (`db.stamp` / `db.add`) of one top-level field.
+    ///
+    /// Unlike `patch_inner`, this records no read of the document, so
+    /// concurrent blind writers to the same document don't conflict. The
+    /// transaction stages a speculative document (its snapshot revision with
+    /// the operations applied, which is what its own later reads see) and the
+    /// operations themselves; the committer applies the operations again to
+    /// the latest committed revision.
+    ///
+    /// - A document missing from the transaction's view is a no-op. Its read
+    ///   is recorded, so a concurrent insert of the id (possible when the
+    ///   snapshot lags the latest commit) conflicts; a deleted document is
+    ///   never written again, so the read costs no contention.
+    /// - If the transaction already staged a non-blind write to the document
+    ///   (insert, patch or replace), that write read or created the document,
+    ///   so the operation is simply applied to it.
+    /// - Eager checks run against the transaction's view. If one fails, the
+    ///   read is recorded before returning the error, so a transaction that
+    ///   catches the error still can't commit against a stale view.
+    #[convex_macro::instrument_future]
+    pub(crate) async fn blind_write_inner(
+        &mut self,
+        id: ResolvedDocumentId,
+        field: FieldName,
+        op: FieldOp,
+    ) -> anyhow::Result<()> {
+        task::consume_budget().await;
+
+        let table_name = self.table_mapping().tablet_name(id.tablet_id)?;
+        anyhow::ensure!(
+            !self.table_mapping().is_system_tablet(id.tablet_id),
+            ErrorMetadata::bad_request(
+                "BlindWriteToSystemTable",
+                format!("{} isn't supported on system tables", op.api_name()),
+            )
+        );
+        anyhow::ensure!(
+            !field.is_system(),
+            ErrorMetadata::bad_request(
+                "BlindWriteToSystemField",
+                format!(
+                    "{} can't write system field \"{field}\"",
+                    op.api_name()
+                ),
+            )
+        );
+        let Some((old_document, old_ts)) =
+            self.get_inner_untracked(id, table_name.clone()).await?
+        else {
+            self.record_by_id_read(id)?;
+            return Ok(());
+        };
+        let result = self
+            .stage_blind_write(id, &table_name, old_document, old_ts, field, op)
+            .await;
+        if result.is_err() {
+            self.record_by_id_read(id)?;
+        }
+        result
+    }
+
+    async fn stage_blind_write(
+        &mut self,
+        id: ResolvedDocumentId,
+        table_name: &TableName,
+        old_document: ResolvedDocument,
+        old_ts: WriteTimestamp,
+        field: FieldName,
+        op: FieldOp,
+    ) -> anyhow::Result<()> {
+        let namespace = self.table_mapping().tablet_namespace(id.tablet_id)?;
+        let old_pending = self.old_pending_document(&old_document, old_ts)?;
+        // The operations to stage. `None` means the document is already pinned
+        // by a non-blind write in this transaction, so this is an ordinary
+        // write.
+        let blind_ops = match self.pending_write(&id) {
+            None => Some(BlindOps::new(field.clone(), op)),
+            Some(update) => match &update.blind_ops {
+                Some(staged_ops) => {
+                    let mut ops = staged_ops.clone();
+                    ops.push(field.clone(), op)?;
+                    Some(ops)
+                },
+                None => None,
+            },
+        };
+
+        let mut fields = old_pending.clone().into_pending_value().into_object_fields()?;
+        op.apply_to_fields(&mut fields, &field)?;
+        let new_document = PendingDocument::new(
+            id,
+            old_document.creation_time(),
+            PendingValue::object(fields)?,
+        )?;
+        if new_document == old_pending {
+            // E.g. adding zero to an existing field, or stamping a field that
+            // already holds this transaction's commit timestamp.
+            return Ok(());
+        }
+
+        if blind_ops.is_some() {
+            SchemaModel::new(self, namespace)
+                .check_blind_field_op(table_name, &field, op)
+                .await?;
+        }
+        let new_document_view = new_document.to_document_with_max_commit_ts()?.into_owned();
+        SchemaModel::new(self, namespace)
+            .enforce(&new_document_view)
+            .await?;
+
+        self.apply_validated_write_inner(
+            id,
+            Some((old_document, old_ts)),
+            Some(new_document),
+            blind_ops,
+        )
     }
 
     #[fastrace::trace]
@@ -1189,6 +1322,40 @@ impl<RT: Runtime> Transaction<RT> {
         id: ResolvedDocumentId,
         table_name: TableName,
     ) -> anyhow::Result<Option<(ResolvedDocument, WriteTimestamp)>> {
+        self.get_inner_impl(id, table_name, ReadTracking::Record)
+            .await
+    }
+
+    /// Like `get_inner`, but records no read in the read set, so the result
+    /// must not affect what the transaction does except through writes that
+    /// the committer re-checks (blind writes). Usage and read limits are still
+    /// tracked, since the document is still read.
+    async fn get_inner_untracked(
+        &mut self,
+        id: ResolvedDocumentId,
+        table_name: TableName,
+    ) -> anyhow::Result<Option<(ResolvedDocument, WriteTimestamp)>> {
+        self.get_inner_impl(id, table_name, ReadTracking::Untracked)
+            .await
+    }
+
+    /// Record the read `get_inner` would have recorded for `id`.
+    fn record_by_id_read(&mut self, id: ResolvedDocumentId) -> anyhow::Result<()> {
+        let index_key = IndexKey::new(vec![], id.into());
+        self.reads.record_indexed_directly(
+            TabletIndexName::by_id(id.tablet_id),
+            IndexedFields::by_id(),
+            Interval::singleton(index_key.to_bytes().into()),
+            &self.limits,
+        )
+    }
+
+    async fn get_inner_impl(
+        &mut self,
+        id: ResolvedDocumentId,
+        table_name: TableName,
+        read_tracking: ReadTracking,
+    ) -> anyhow::Result<Option<(ResolvedDocument, WriteTimestamp)>> {
         let index_name = TabletIndexName::by_id(id.tablet_id);
         let printable_index_name = IndexName::by_id(table_name.clone());
         let index_key = IndexKey::new(vec![], id.into());
@@ -1208,12 +1375,17 @@ impl<RT: Runtime> Transaction<RT> {
             .await
             .try_into()
             .map_err(|_| anyhow::anyhow!("expected result"))?;
-        self.reads.record_indexed_directly(
-            index_name,
-            IndexedFields::by_id(),
-            interval,
-            &self.limits,
-        )?;
+        match read_tracking {
+            ReadTracking::Record => {
+                self.reads.record_indexed_directly(
+                    index_name,
+                    IndexedFields::by_id(),
+                    interval,
+                    &self.limits,
+                )?;
+            },
+            ReadTracking::Untracked => {},
+        }
         let IndexRangeResponse {
             page: range_results,
             cursor,
@@ -1256,6 +1428,18 @@ impl<RT: Runtime> Transaction<RT> {
         id: ResolvedDocumentId,
         old_document_and_ts: Option<(ResolvedDocument, WriteTimestamp)>,
         new_document: Option<PendingDocument>,
+    ) -> anyhow::Result<()> {
+        self.apply_validated_write_inner(id, old_document_and_ts, new_document, None)
+    }
+
+    /// [`Self::apply_validated_write`], for a write that may be blind (see
+    /// [`Writes::update`]).
+    fn apply_validated_write_inner(
+        &mut self,
+        id: ResolvedDocumentId,
+        old_document_and_ts: Option<(ResolvedDocument, WriteTimestamp)>,
+        new_document: Option<PendingDocument>,
+        blind_ops: Option<BlindOps>,
     ) -> anyhow::Result<()> {
         // Implement something like two-phase commit between the index and the document
         // store. We first guarantee that the changes are valid for the index and
@@ -1325,6 +1509,7 @@ impl<RT: Runtime> Transaction<RT> {
             id,
             old_document_and_ts,
             new_document,
+            blind_ops,
             &self.limits,
         )?;
         stats.rows_written += 1;

@@ -30,6 +30,7 @@ use common::{
         DocumentUpdateWithPrevTs,
         ParseDocument,
         ParsedDocument,
+        PendingDocumentUpdate,
         ResolvedDocument,
     },
     errors::{
@@ -76,6 +77,7 @@ use common::{
         DatabaseIndexUpdate,
         DatabaseIndexValue,
         RepeatableTimestamp,
+        TabletIndexName,
         Timestamp,
         WriteTimestamp,
     },
@@ -128,7 +130,10 @@ use vector::VectorIndexWriteSize;
 
 use crate::{
     bootstrap_model::defaults::BootstrapTableIds,
-    database::ConflictingReadWithWriteSource,
+    database::{
+        ConflictingRead,
+        ConflictingReadWithWriteSource,
+    },
     metrics::{
         self,
         bootstrap_update_timer,
@@ -155,7 +160,9 @@ use crate::{
     },
     write_log::{
         index_keys_from_full_documents,
+        DurableSignal,
         IndexKeyWrites,
+        LatestWrite,
         LogWriter,
         OrderedDocumentWrites,
         PackedDocumentUpdate,
@@ -920,7 +927,7 @@ impl<RT: Runtime> Committer<RT> {
         transaction: FinalTransaction,
         write_source: WriteSource,
         validated_through: Timestamp,
-    ) -> anyhow::Result<ValidatedCommit> {
+    ) -> anyhow::Result<Option<ValidatedCommit>> {
         let commit_ts = self.next_commit_ts()?;
         metrics::log_commit_validation_window(commit_ts.secs_since_f64(validated_through));
         let timer = metrics::commit_is_stale_timer();
@@ -939,11 +946,35 @@ impl<RT: Runtime> Committer<RT> {
         // every unresolved commit timestamp in the write set replaced by it,
         // so nothing unresolved reaches persistence or the durable indexes.
         // Concrete documents move through without cloning.
-        let mut ordered_updates: Vec<DocumentUpdateWithPrevTs> = transaction
-            .writes
-            .into_coalesced_writes()
-            .map(|update| Arc::unwrap_or_clone(update).resolve(commit_ts))
-            .collect::<anyhow::Result<_>>()?;
+        //
+        // Blind writes are first rebased onto the latest committed revision of
+        // their document (published or pending), in commit order. Commits this
+        // one is rebased on that aren't durable yet go in
+        // `durable_dependencies`.
+        let begin_ts = *transaction.begin_timestamp;
+        let mut durable_dependencies = Vec::new();
+        let mut ordered_updates: Vec<DocumentUpdateWithPrevTs> = Vec::new();
+        for update in transaction.writes.into_coalesced_writes() {
+            let mut update = Arc::unwrap_or_clone(update);
+            if update.is_blind() {
+                match self.rebase_blind_write(update, begin_ts, &mut durable_dependencies) {
+                    Ok(Some(rebased)) => update = rebased,
+                    // The document is gone: blind writes never bring it back.
+                    Ok(None) => continue,
+                    Err(conflict) => anyhow::bail!(conflict.into_error(
+                        &transaction.table_mapping,
+                        &transaction.component_registry,
+                        &write_source
+                    )),
+                }
+            }
+            ordered_updates.push(update.resolve(commit_ts)?);
+        }
+        if ordered_updates.is_empty() {
+            // Every write was a blind write to a document that has since been
+            // deleted, so the transaction wrote nothing.
+            return Ok(None);
+        }
         // The updates are ordered using table_dependency_sort_key,
         // which is the same order they should be applied to database metadata
         // and index data structures
@@ -971,20 +1002,83 @@ impl<RT: Runtime> Committer<RT> {
             .map(|update| PackedDocumentUpdate::pack(&update))
             .collect();
         let index_registry = snapshot.index_registry.clone();
+        let (durable_sender, durable_receiver) = oneshot::channel();
         let pending_write = self.pending_writes.push_back(
             commit_ts,
             packed_updates.clone(),
             write_source,
             snapshot,
+            durable_receiver.shared(),
         );
         drop(timer);
 
-        Ok(ValidatedCommit {
+        Ok(Some(ValidatedCommit {
             index_writes,
             document_writes,
             pending_write,
             ordered_updates: packed_updates,
             index_registry,
+            durable_sender,
+            durable_dependencies,
+        }))
+    }
+
+    /// Rebase a blind write (`db.stamp` / `db.add`) onto the latest committed
+    /// revision of its document: the newest pending commit that wrote it, else
+    /// the newest published commit after the transaction's snapshot, else the
+    /// snapshot revision itself. Returns `None` if the document no longer
+    /// exists.
+    ///
+    /// If the operations can't be applied to the latest revision (a
+    /// concurrent write changed the field's type, overflow, size), or the
+    /// write log no longer covers the snapshot, this returns a conflict, so the
+    /// mutation retries and its eager checks report the problem against a
+    /// fresh snapshot. Nothing fails the committer itself.
+    fn rebase_blind_write(
+        &self,
+        update: PendingDocumentUpdate,
+        begin_ts: Timestamp,
+        durable_dependencies: &mut Vec<DurableSignal>,
+    ) -> Result<Option<PendingDocumentUpdate>, ConflictingReadWithWriteSource> {
+        let id = update.id;
+        let conflict = |write_ts: Timestamp, write_source: WriteSource| {
+            ConflictingReadWithWriteSource {
+                read: ConflictingRead {
+                    index: TabletIndexName::by_id(id.tablet_id),
+                    id,
+                    stack_traces: None,
+                },
+                write_source,
+                write_ts,
+            }
+        };
+        let latest = match self.pending_writes.latest_write(&id) {
+            Some(latest) => Some(latest),
+            None => self.log.latest_write(id, begin_ts).map_err(|_| {
+                conflict(begin_ts, WriteSource::system("blind_write_out_of_retention"))
+            })?,
+        };
+        let (latest_revision, latest_writer) = match latest {
+            // Nothing committed the document since the snapshot.
+            None => (update.old_document.clone(), None),
+            Some(LatestWrite {
+                ts,
+                document,
+                write_source,
+                durable,
+            }) => {
+                durable_dependencies.extend(durable);
+                (
+                    document.map(|document| (document.unpack(), ts)),
+                    Some((ts, write_source)),
+                )
+            },
+        };
+        update.rebase_blind(latest_revision).map_err(|error| {
+            tracing::debug!("Blind write to {id} conflicts at commit: {error:#}");
+            let (write_ts, write_source) =
+                latest_writer.unwrap_or((begin_ts, WriteSource::system("blind_write")));
+            conflict(write_ts, write_source)
         })
     }
 
@@ -1078,6 +1172,7 @@ impl<RT: Runtime> Committer<RT> {
         virtual_system_mapping: VirtualSystemMapping,
         write_source: WriteSource,
         submitted_at: Instant,
+        durable_dependencies: Vec<DurableSignal>,
     ) -> anyhow::Result<(WriteVolume, IndexKeyWrites)> {
         Self::track_commit(
             usage_tracking,
@@ -1131,6 +1226,15 @@ impl<RT: Runtime> Committer<RT> {
             bytes: write_bytes,
             rows: (document_writes.len() + index_writes.len()) as u64,
         };
+        // A blind write rebased on another pending commit's revision folds
+        // that commit's effect into its own document, so it must not become
+        // durable first. If that commit's write fails, the committer shuts
+        // down before publishing either.
+        for dependency in durable_dependencies {
+            dependency.await.context(
+                "A commit that a blind write was rebased on did not reach persistence",
+            )?;
+        }
         write_batcher
             .write(document_writes, index_writes, write_bytes)
             .await
@@ -1247,16 +1351,25 @@ impl<RT: Runtime> Committer<RT> {
         let table_mapping = transaction.table_mapping.clone();
         let component_registry = transaction.component_registry.clone();
         let usage_tracking = transaction.usage_tracker.clone();
+        let begin_ts = *transaction.begin_timestamp;
         let ValidatedCommit {
             index_writes,
             document_writes,
             pending_write,
             ordered_updates,
             index_registry,
+            durable_sender,
+            durable_dependencies,
         } = match block_in_place(|| {
             self.validate_commit(transaction, write_source.clone(), validated_through)
         }) {
-            Ok(v) => v,
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                // Nothing to write: answer like a read-only transaction.
+                commit_timer.finish();
+                let _ = result.send(Ok(begin_ts));
+                return None;
+            },
             Err(e) => {
                 let _ = result.send(Err(e));
                 return None;
@@ -1293,10 +1406,13 @@ impl<RT: Runtime> Committer<RT> {
                         virtual_system_mapping,
                         write_source,
                         submitted_at,
+                        durable_dependencies,
                     )
                     .in_span(Span::enter_with_local_parent(name)),
                 ));
                 let (write_volume, index_key_writes) = handle.await??;
+                // Later blind writes rebased on this commit may now be written.
+                let _ = durable_sender.send(());
                 pause_client.wait(AFTER_PENDING_WRITE_SNAPSHOT).await;
                 Ok(PersistenceWrite::Commit {
                     pending_write,
@@ -1789,4 +1905,9 @@ struct ValidatedCommit {
     pending_write: PendingWriteHandle,
     ordered_updates: OrderedDocumentWrites,
     index_registry: IndexRegistry,
+    /// Signals [`PendingWrites`] that this commit is durable.
+    durable_sender: oneshot::Sender<()>,
+    /// Pending commits that blind writes in this commit were rebased on. This
+    /// commit must not become durable before they do.
+    durable_dependencies: Vec<DurableSignal>,
 }

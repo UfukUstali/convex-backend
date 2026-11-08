@@ -59,6 +59,23 @@ message PendingDocumentUpdate {
   // `old_ts` should be present iff `old_document` is present
   optional uint64 old_ts = 4;
   PendingDocument new_document = 2;
+  // Non-empty iff this is a blind write (`db.stamp` / `db.add`): the
+  // transaction recorded no read of the document, and the committer re-applies
+  // these operations to the latest committed revision.
+  repeated BlindFieldOp blind_ops = 5;
+}
+
+// One blind operation on a top-level field.
+message BlindFieldOp {
+  optional string field = 1;
+  oneof op {
+    // Set the field to the commit timestamp.
+    google.protobuf.Empty stamp = 2;
+    // Add to an int64 field.
+    int64 add_int64 = 3;
+    // Add to a float64 field.
+    double add_float64 = 4;
+  }
 }
 
 message TabletIdAndTableNumber {

@@ -5,6 +5,7 @@ use std::{
 
 use anyhow::Context;
 use common::{
+    blind_ops::FieldOp,
     bootstrap_model::components::ComponentState,
     components::ComponentId,
     document::{
@@ -28,6 +29,7 @@ use indexing::index_reader::{
 use itertools::Itertools;
 use value::{
     DeveloperDocumentId,
+    FieldName,
     PendingValue,
     ResolvedDocumentId,
     TableName,
@@ -238,6 +240,27 @@ impl<'a, RT: Runtime> UserFacingModel<'a, RT> {
 
         let new_document = self.tx.replace_inner(id_, value).await?;
         Ok(new_document)
+    }
+
+    /// Blind write (`db.stamp` / `db.add`) of one top-level field: record
+    /// `op` for the committer to apply to the latest version of the document,
+    /// without reading it. A missing document is a no-op. See
+    /// `Transaction::blind_write_inner`.
+    #[fastrace::trace]
+    #[convex_macro::instrument_future]
+    pub async fn blind_write(
+        &mut self,
+        id: DeveloperDocumentId,
+        field: FieldName,
+        op: FieldOp,
+    ) -> anyhow::Result<()> {
+        // Virtual tables are backed by system tables, so this rejects both.
+        if self.tx.is_system(self.namespace, id.table()) {
+            anyhow::bail!(unauthorized_error(op.api_name()))
+        }
+        self.require_active_component().await?;
+        let id_ = self.tx.resolve_developer_id(&id, self.namespace)?;
+        self.tx.blind_write_inner(id_, field, op).await
     }
 
     /// Delete the document at the given path -- called from user facing APIs

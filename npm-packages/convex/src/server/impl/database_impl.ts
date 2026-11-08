@@ -127,6 +127,51 @@ async function replace(table: string | undefined, id: any, value: any) {
   });
 }
 
+async function stamp(table: string, id: any, field: any) {
+  validateArg(table, 1, "stamp", "table");
+  validateArg(id, 2, "stamp", "id");
+  validateArg(field, 3, "stamp", "field");
+  if (typeof field !== "string") {
+    throw new Error(
+      `Invalid argument \`field\` for \`db.stamp\`, expected string but got '${typeof field}': ${
+        field as any
+      }`,
+    );
+  }
+  await performAsyncSyscall("1.0/stamp", {
+    table,
+    id: convexToJson(id),
+    field,
+  });
+}
+
+async function add(table: string, id: any, field: any, delta: any) {
+  validateArg(table, 1, "add", "table");
+  validateArg(id, 2, "add", "id");
+  validateArg(field, 3, "add", "field");
+  validateArg(delta, 4, "add", "delta");
+  if (typeof field !== "string") {
+    throw new Error(
+      `Invalid argument \`field\` for \`db.add\`, expected string but got '${typeof field}': ${
+        field as any
+      }`,
+    );
+  }
+  if (typeof delta !== "number" && typeof delta !== "bigint") {
+    throw new Error(
+      `Invalid argument \`delta\` for \`db.add\`, expected number or bigint but got '${typeof delta}': ${
+        delta as any
+      }`,
+    );
+  }
+  await performAsyncSyscall("1.0/add", {
+    table,
+    id: convexToJson(id),
+    field,
+    delta: convexToJson(delta),
+  });
+}
+
 async function delete_(table: string | undefined, id: any) {
   validateArg(id, 1, "delete", "id");
   await performAsyncSyscall("1.0/remove", {
@@ -160,6 +205,12 @@ export function setupWriter(): GenericDatabaseWriter<GenericDataModel> &
       return arg1 !== undefined
         ? await delete_(arg0, arg1)
         : await delete_(undefined, arg0);
+    },
+    stamp: async (table: any, id: any, field: any) => {
+      return await stamp(table, id, field);
+    },
+    add: async (table: any, id: any, field: any, delta: any) => {
+      return await add(table, id, field, delta);
     },
     table: (tableName) => {
       return new TableWriter(tableName, false);
@@ -207,5 +258,11 @@ class TableWriter extends TableReader {
   }
   async delete(id: any) {
     return delete_(this.tableName, id);
+  }
+  async stamp(id: any, field: any) {
+    return stamp(this.tableName, id, field);
+  }
+  async add(id: any, field: any, delta: any) {
+    return add(this.tableName, id, field, delta);
   }
 }

@@ -357,11 +357,16 @@ impl PendingWritesFixture {
     fn stage(&self) -> PendingWrites {
         let mut pending_writes = PendingWrites::new();
         for (ts, writes) in &self.commits {
+            // Staged commits don't depend on each other's durability here, so
+            // mark each one durable up front.
+            let (durable_sender, durable_receiver) = tokio::sync::oneshot::channel();
+            let _ = durable_sender.send(());
             pending_writes.push_back(
                 *ts,
                 writes.clone(),
                 WriteSource::system("bench"),
                 self.snapshot.clone(),
+                futures::FutureExt::shared(durable_receiver),
             );
         }
         pending_writes

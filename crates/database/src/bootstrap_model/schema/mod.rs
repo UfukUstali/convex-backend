@@ -13,6 +13,10 @@ use anyhow::Context;
 use async_recursion::async_recursion;
 use common::{
     self,
+    blind_ops::{
+        BlindValueType,
+        FieldOp,
+    },
     bootstrap_model::schema::{
         SchemaMetadata,
         SchemaState,
@@ -20,7 +24,9 @@ use common::{
     document::ResolvedDocument,
     runtime::Runtime,
     schemas::{
+        validator::Validator,
         DatabaseSchema,
+        DocumentSchema,
         SchemaValidationError,
         TableValidationOutcome,
     },
@@ -31,7 +37,9 @@ use shape_inference::{
     ProdConfig,
 };
 use value::{
+    FieldName,
     FieldPath,
+    IdentifierFieldName,
     NamespacedTableMapping,
     ResolvedDocumentId,
     TableName,
@@ -215,6 +223,105 @@ impl<'a, RT: Runtime> SchemaModel<'a, RT> {
             },
         }
 
+        Ok(())
+    }
+
+    /// Check that a blind write (`db.stamp` / `db.add`) to `field` can't make
+    /// a valid document invalid, whatever value the committer ends up writing.
+    ///
+    /// The committer applies blind writes to the latest committed revision
+    /// without running schema validation, so instead this requires every
+    /// validator that is or may become enforced for the table (the active
+    /// schema's, an in-progress schema's, and staged validators) to give
+    /// `field`, in every branch of a union, a validator that accepts every
+    /// value of the type the write produces. Then changing that one field to
+    /// any such value keeps a valid document valid. The schema reads are
+    /// recorded, so a schema change conflicts with the transaction.
+    pub async fn check_blind_field_op(
+        &mut self,
+        table_name: &TableName,
+        field: &FieldName,
+        op: FieldOp,
+    ) -> anyhow::Result<()> {
+        let required = match op.value_type() {
+            BlindValueType::Int64 => Validator::Int64,
+            BlindValueType::Float64 => Validator::Float64,
+        };
+        let check = |schema: &DatabaseSchema| -> Result<(), String> {
+            let Some(table) = schema.tables.get(table_name) else {
+                return Ok(());
+            };
+            // An unenforced validator doesn't constrain writes, but a staged
+            // one may become enforced.
+            let document_type = table
+                .document_type
+                .as_ref()
+                .filter(|_| schema.schema_validation);
+            for document_schema in document_type
+                .into_iter()
+                .chain(table.staged_document_type.as_ref())
+            {
+                Self::check_blind_field_in_document_schema(document_schema, field, &required)?;
+            }
+            Ok(())
+        };
+        let mut errors = vec![];
+        if let Some((_, active)) = self.get_by_state(SchemaState::Active).await?
+            && let Err(e) = check(&active)
+        {
+            errors.push(e);
+        }
+        for state in [SchemaState::Pending, SchemaState::Validated] {
+            if let Some((_, in_progress)) = self.get_by_state(state).await?
+                && let Err(e) = check(&in_progress)
+            {
+                errors.push(format!("{e} (in the schema being pushed)"));
+            }
+        }
+        if let Some(error) = errors.into_iter().next() {
+            anyhow::bail!(ErrorMetadata::bad_request(
+                "BlindWriteSchemaMismatch",
+                format!(
+                    "{} can't write field \"{field}\" of table \"{table_name}\": {error}. The \
+                     committer applies {} to the latest version of the document without \
+                     re-checking the schema, so the field's validator must accept every {}.",
+                    op.api_name(),
+                    op.api_name(),
+                    match op.value_type() {
+                        BlindValueType::Int64 => "int64",
+                        BlindValueType::Float64 => "float64",
+                    },
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_blind_field_in_document_schema(
+        document_schema: &DocumentSchema,
+        field: &FieldName,
+        required: &Validator,
+    ) -> Result<(), String> {
+        let DocumentSchema::Union(objects) = document_schema else {
+            return Ok(());
+        };
+        // Object validator fields are identifiers. A field name that isn't one
+        // can't appear in any object validator.
+        let identifier: Option<IdentifierFieldName> = field.clone().try_into().ok();
+        for object in objects {
+            let field_validator = identifier
+                .as_ref()
+                .and_then(|identifier| object.0.get(identifier));
+            match field_validator {
+                None => return Err("the table's validator doesn't allow the field".to_string()),
+                Some(field_validator) if !required.is_subset(&field_validator.validator) => {
+                    return Err(format!(
+                        "its validator is {field_validator}, which doesn't accept every {required}"
+                    ));
+                },
+                Some(_) => {},
+            }
+        }
         Ok(())
     }
 

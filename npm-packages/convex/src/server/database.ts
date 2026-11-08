@@ -373,6 +373,86 @@ export interface GenericDatabaseWriter<
   delete(id: GenericId<TableNamesInDataModel<DataModel>>): Promise<void>;
 
   /**
+   * Set a field of an existing document to this mutation's commit timestamp,
+   * without reading the document.
+   *
+   * Unlike `db.patch(table, id, { [field]: db.vars.commitTs })`, this doesn't
+   * add the document to the mutation's read set, so concurrent mutations that
+   * stamp the same document don't conflict with each other. The timestamp is
+   * applied when the mutation commits, to the latest version of the document,
+   * and indexes on the field are updated like any other write. Commits apply
+   * in timestamp order, so the field always holds the timestamp of the latest
+   * mutation that stamped it.
+   *
+   * - The field is set to an int64 (`bigint`). The table's schema, if
+   *   enforced, must accept every int64 for this field, e.g. `v.int64()` or
+   *   `v.commitTs()`, optional or not.
+   * - If the document doesn't exist when the mutation commits (for example,
+   *   a concurrent mutation deleted it), this does nothing. It never brings a
+   *   document back.
+   * - Reading the document later in the same mutation shows the field as
+   *   {@link CommitTsPlaceholder}, and records the read as usual.
+   * - Only top-level, non-system fields can be stamped.
+   *
+   * @example
+   * ```typescript
+   * // Every mutation touching an app bumps its change marker, without
+   * // conflicting with the others:
+   * await ctx.db.stamp("apps", appId, "changedAt");
+   * ```
+   *
+   * @param table - The name of the table the document is in.
+   * @param id - The {@link values.GenericId} of the document to stamp.
+   * @param field - The top-level field to set to the commit timestamp.
+   */
+  stamp<TableName extends TableNamesInDataModel<DataModel>>(
+    table: TableName,
+    id: GenericId<NonUnion<TableName>>,
+    field: StampableField<DocumentByName<DataModel, TableName>>,
+  ): Promise<void>;
+
+  /**
+   * Add a number to a field of an existing document, without reading the
+   * document.
+   *
+   * This doesn't add the document to the mutation's read set, so concurrent
+   * mutations that add to the same document don't conflict with each other.
+   * The delta is applied when the mutation commits, to the latest value of
+   * the field, and indexes on the field are updated like any other write.
+   *
+   * - `delta` must have the field's type: a `bigint` for an int64 field, a
+   *   `number` for a float64 field. A missing field counts as zero.
+   * - The table's schema, if enforced, must accept every value of that type
+   *   for this field, e.g. `v.int64()` or `v.number()`, optional or not.
+   * - Int64 overflow is an error.
+   * - If the document doesn't exist when the mutation commits, this does
+   *   nothing. It never brings a document back.
+   * - Several adds to the same field in one mutation sum up. Reading the
+   *   document later in the same mutation shows the sum applied to the value
+   *   this mutation sees, and records the read as usual.
+   * - Only top-level, non-system fields can be added to.
+   *
+   * @example
+   * ```typescript
+   * await ctx.db.add("teams", teamId, "memberCount", 1n);
+   * ```
+   *
+   * @param table - The name of the table the document is in.
+   * @param id - The {@link values.GenericId} of the document to update.
+   * @param field - The top-level numeric field to add to.
+   * @param delta - The amount to add.
+   */
+  add<
+    TableName extends TableNamesInDataModel<DataModel>,
+    Field extends AddableField<DocumentByName<DataModel, TableName>>,
+  >(
+    table: TableName,
+    id: GenericId<NonUnion<TableName>>,
+    field: Field,
+    delta: AddDelta<DocumentByName<DataModel, TableName>, Field>,
+  ): Promise<void>;
+
+  /**
    * Values that are not known until the mutation commits.
    */
   vars: {
@@ -460,6 +540,33 @@ export interface BaseTableWriter<
    * @param id - The {@link values.GenericId} of the document to remove.
    */
   delete(id: GenericId<TableName>): Promise<void>;
+
+  /**
+   * Set a field of an existing document to this mutation's commit timestamp,
+   * without reading the document. See {@link GenericDatabaseWriter.stamp}.
+   *
+   * @param id - The {@link values.GenericId} of the document to stamp.
+   * @param field - The top-level field to set to the commit timestamp.
+   */
+  stamp(
+    id: GenericId<TableName>,
+    field: StampableField<DocumentByName<DataModel, TableName>>,
+  ): Promise<void>;
+
+  /**
+   * Add a number to a field of an existing document, without reading the
+   * document. See {@link GenericDatabaseWriter.add}.
+   *
+   * @param id - The {@link values.GenericId} of the document to update.
+   * @param field - The top-level numeric field to add to.
+   * @param delta - The amount to add: a `bigint` for an int64 field, a
+   * `number` for a float64 field.
+   */
+  add<Field extends AddableField<DocumentByName<DataModel, TableName>>>(
+    id: GenericId<TableName>,
+    field: Field,
+    delta: AddDelta<DocumentByName<DataModel, TableName>, Field>,
+  ): Promise<void>;
 }
 
 /**
@@ -469,6 +576,48 @@ export interface BaseTableWriter<
 type NonUnion<T> = T extends never // `never` is the bottom type for TypeScript unions
   ? never
   : T;
+
+/**
+ * Top-level, non-system fields of `Document` that can hold an int64, so
+ * `db.stamp` can set them to the commit timestamp.
+ *
+ * @public
+ */
+export type StampableField<Document> = {
+  [Field in keyof Document & string]-?: Field extends `_${string}`
+    ? never
+    : bigint extends Document[Field]
+      ? Field
+      : never;
+}[keyof Document & string];
+
+/**
+ * Top-level, non-system fields of `Document` that can hold an int64 or a
+ * float64, so `db.add` can add to them.
+ *
+ * @public
+ */
+export type AddableField<Document> = {
+  [Field in keyof Document & string]-?: Field extends `_${string}`
+    ? never
+    : bigint extends Document[Field]
+      ? Field
+      : number extends Document[Field]
+        ? Field
+        : never;
+}[keyof Document & string];
+
+/**
+ * The `delta` that `db.add` accepts for `Field`: a `bigint` if the field can
+ * hold an int64, a `number` if it can hold a float64.
+ *
+ * @public
+ */
+export type AddDelta<Document, Field> = Field extends keyof Document
+  ?
+      | (bigint extends Document[Field] ? bigint : never)
+      | (number extends Document[Field] ? number : never)
+  : never;
 
 /**
  * This is like Partial, but it also allows undefined to be passed to optional

@@ -49,7 +49,10 @@ use common::{
     value::ResolvedDocumentId,
 };
 use errors::ErrorMetadata;
-use futures::Future;
+use futures::{
+    future::Shared,
+    Future,
+};
 use imbl::{
     OrdMap,
     OrdSet,
@@ -892,6 +895,51 @@ impl LogWriter {
     pub fn snapshot(&self) -> WriteLogSnapshot {
         WriteLogSnapshot(self.inner.lock().log.clone())
     }
+
+    /// The newest published revision of document `id` written after
+    /// `after_ts`, or `None` if no published commit after `after_ts` wrote it.
+    ///
+    /// Every database index write carries the full new document, so this
+    /// looks for the document in its table's `by_id` index, scanning commits
+    /// newest first.
+    pub fn latest_write(
+        &self,
+        id: ResolvedDocumentId,
+        after_ts: Timestamp,
+    ) -> Result<Option<LatestWrite>, OutOfRetentionError> {
+        let snapshot = { self.inner.lock().log.clone() };
+        if after_ts < snapshot.purged_ts {
+            return Err(OutOfRetentionError {
+                reads_ts: after_ts,
+                purged_ts: snapshot.purged_ts,
+            });
+        }
+        let Some(writes) = snapshot
+            .by_database_index
+            .0
+            .get(&TabletIndexName::by_id(id.tablet_id))
+        else {
+            return Ok(None);
+        };
+        let latest = block_in_place(|| {
+            writes
+                .range((Bound::Excluded(after_ts), Bound::Unbounded))
+                .rev()
+                .find_map(|write| {
+                    let index_write = write
+                        .index_updates
+                        .iter()
+                        .find(|index_write| index_write.document_id == id)?;
+                    Some(LatestWrite {
+                        ts: write.ts,
+                        document: index_write.new_document.clone(),
+                        write_source: write.write_source.clone(),
+                        durable: None,
+                    })
+                })
+        });
+        Ok(latest)
+    }
 }
 
 /// A point-in-time view of the write log that can be moved to another thread.
@@ -919,36 +967,45 @@ struct PendingKeyWriter {
 }
 
 /// The database index keys written by all pending commits for a single index,
-/// sorted by key. Index keys end with the document id, and a document written
-/// by one pending commit can't be written by another. The later commit read
-/// the document at a timestamp before every pending commit, so it conflicts
-/// with the earlier write. Each key therefore has exactly one pending writer.
+/// sorted by key, with the commits that wrote each key in commit order.
+///
+/// Index keys end with the document id, so only commits that write the same
+/// document share a key. An ordinary write can't share a document with
+/// another pending commit: it read the document at a timestamp before every
+/// pending commit, so it conflicts with the earlier write. Blind writes
+/// (`db.stamp` / `db.add`) don't read the document, so several pending
+/// commits may write it, each rebased on the one before.
 #[derive(Default)]
-struct PendingKeysInIndex(BTreeMap<Arc<[u8]>, PendingKeyWriter>);
+struct PendingKeysInIndex(BTreeMap<Arc<[u8]>, Vec<PendingKeyWriter>>);
 
 impl PendingKeysInIndex {
     fn insert(&mut self, key: Arc<[u8]>, writer: PendingKeyWriter) {
-        let ts = writer.ts;
-        if let Some(existing) = self.0.insert(key, writer) {
-            panic!(
-                "index key written by pending commits at {} and {ts}",
-                existing.ts
+        let writers = self.0.entry(key).or_default();
+        if let Some(last) = writers.last() {
+            assert!(
+                last.ts < writer.ts,
+                "index key written by pending commits out of order: {} then {}",
+                last.ts,
+                writer.ts
             );
         }
+        writers.push(writer);
     }
 
-    /// Removes the entry for `key`, which must have been written by the commit
-    /// at `ts`.
+    /// Removes the oldest writer of `key`, which must be the commit at `ts`.
     fn remove(&mut self, key: &[u8], ts: Timestamp) {
-        let writer = self
-            .0
-            .remove(key)
-            .unwrap_or_else(|| panic!("index key of pending write at {ts} is missing"));
+        let Some(writers) = self.0.get_mut(key) else {
+            panic!("index key of pending write at {ts} is missing");
+        };
+        let writer = writers.remove(0);
         assert_eq!(
             writer.ts, ts,
             "index key of pending write at {ts} was written at {}",
             writer.ts
         );
+        if writers.is_empty() {
+            self.0.remove(key);
+        }
     }
 
     fn is_empty(&self) -> bool {
@@ -956,19 +1013,33 @@ impl PendingKeysInIndex {
     }
 
     /// Returns an index key contained in `intervals` that has a pending write,
-    /// along with the commit that wrote it.
+    /// along with the latest commit that wrote it.
     fn overlaps(&self, intervals: &IntervalSet) -> Option<(&[u8], &PendingKeyWriter)> {
         // Both sides are sorted by key, so probe whichever is smaller against
         // the other rather than scanning both.
-        let (key, writer) = if self.0.len() <= intervals.len() {
+        let (key, writers) = if self.0.len() <= intervals.len() {
             self.0.iter().find(|(key, _)| intervals.contains(key))?
         } else {
             intervals
                 .iter_ref()
                 .find_map(|interval| self.0.range::<[u8], _>(interval).next())?
         };
-        Some((key, writer))
+        Some((key, writers.last()?))
     }
+}
+
+/// Resolves once a pending commit is durable in persistence, or with an error
+/// if the commit's persistence write was abandoned.
+pub type DurableSignal = Shared<oneshot::Receiver<()>>;
+
+/// The newest revision of a document written after some timestamp.
+pub struct LatestWrite {
+    pub ts: Timestamp,
+    /// `None` if the write deleted the document.
+    pub document: Option<PackedDocument>,
+    pub write_source: WriteSource,
+    /// Set if the commit is still pending: resolves once it is durable.
+    pub durable: Option<DurableSignal>,
 }
 
 struct PendingWrite {
@@ -976,6 +1047,9 @@ struct PendingWrite {
     writes: OrderedDocumentWrites,
     write_source: WriteSource,
     snapshot: Snapshot,
+    /// Resolves once this commit is durable, so that a later blind write
+    /// rebased on it waits before it becomes durable itself.
+    durable: DurableSignal,
     /// The keys this commit added to [`PendingWrites::by_database_index`],
     /// retained so they can be removed once it is published.
     index_keys: BTreeMap<TabletIndexName, Vec<Arc<[u8]>>>,
@@ -984,8 +1058,11 @@ struct PendingWrite {
 /// Pending writes are used by the committer to detect conflicts between a new
 /// commit and a commit that has started but has not finished writing to
 /// persistence and snapshot_manager.
-/// These pending writes do not conflict with each other so any subset of them
-/// may be written to persistence, in any order.
+/// Ordinary pending writes do not conflict with each other, so any subset of
+/// them may be written to persistence, in any order. The exception is a blind
+/// write (`db.stamp` / `db.add`) rebased on a document revision from another
+/// pending commit: it must not become durable before that commit does, which
+/// the committer ensures with [`LatestWrite::durable`].
 pub struct PendingWrites {
     /// Pending commits in commit order, oldest first.
     by_ts: VecDeque<PendingWrite>,
@@ -1012,6 +1089,7 @@ impl PendingWrites {
         writes: OrderedDocumentWrites,
         write_source: WriteSource,
         snapshot: Snapshot,
+        durable: DurableSignal,
     ) -> PendingWriteHandle {
         if let Some(last) = self.by_ts.back() {
             assert!(last.ts < ts, "{:?} >= {}", last.ts, ts);
@@ -1023,9 +1101,31 @@ impl PendingWrites {
             writes,
             write_source,
             snapshot,
+            durable,
             index_keys,
         });
         PendingWriteHandle(ts)
+    }
+
+    /// The newest pending revision of document `id`, if a pending commit
+    /// wrote it.
+    ///
+    /// This scans the pending commits' writes, newest first. There are at
+    /// most `COMMITTER_MAX_CONCURRENT_COMMITS` of them, and only blind writes
+    /// call this.
+    pub fn latest_write(&self, id: &ResolvedDocumentId) -> Option<LatestWrite> {
+        self.by_ts.iter().rev().find_map(|pending_write| {
+            let update = pending_write
+                .writes
+                .iter()
+                .find(|update| update.id == *id)?;
+            Some(LatestWrite {
+                ts: pending_write.ts,
+                document: update.new_document.clone(),
+                write_source: pending_write.write_source.clone(),
+                durable: Some(pending_write.durable.clone()),
+            })
+        })
     }
 
     /// Adds the database index keys the commit at `ts` writes to
@@ -1188,5 +1288,49 @@ pub struct PendingWriteHandle(Timestamp);
 impl PendingWriteHandle {
     pub fn must_commit_ts(&self) -> Timestamp {
         self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use common::{
+        interval::IntervalSet,
+        types::Timestamp,
+    };
+    use value::ResolvedDocumentId;
+
+    use super::{
+        PendingKeyWriter,
+        PendingKeysInIndex,
+    };
+
+    /// Blind writes let several pending commits write the same index key.
+    #[test]
+    fn test_pending_key_with_several_writers() -> anyhow::Result<()> {
+        let ts1 = Timestamp::MIN.succ()?;
+        let ts2 = ts1.succ()?;
+        let key: Arc<[u8]> = Arc::from(&b"key"[..]);
+        let mut keys = PendingKeysInIndex::default();
+        for ts in [ts1, ts2] {
+            keys.insert(
+                key.clone(),
+                PendingKeyWriter {
+                    ts,
+                    document_id: ResolvedDocumentId::MIN,
+                },
+            );
+        }
+        // Conflicts report the latest writer.
+        let (_, writer) = keys.overlaps(&IntervalSet::All).unwrap();
+        assert_eq!(writer.ts, ts2);
+        // Commits are published oldest first.
+        keys.remove(&key, ts1);
+        let (_, writer) = keys.overlaps(&IntervalSet::All).unwrap();
+        assert_eq!(writer.ts, ts2);
+        keys.remove(&key, ts2);
+        assert!(keys.is_empty());
+        Ok(())
     }
 }

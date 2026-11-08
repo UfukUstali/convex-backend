@@ -8,6 +8,13 @@
   `jti` claim is typed as a string, and the docs note that Convex sets a random
   one when you don't pass your own.
 
+- Added `ctx.db.stamp(table, id, field)` and `ctx.db.add(table, id, field,
+  delta)` to mutations. They set a field to the mutation's commit timestamp or
+  add a number to it without reading the document, so concurrent mutations
+  writing the same document this way don't conflict. The write is applied at
+  commit to the latest version of the document, and does nothing if the
+  document no longer exists.
+
 ## 1.49.0
 
 - New `npx convex plugins install` command, which installs the Convex plugin for

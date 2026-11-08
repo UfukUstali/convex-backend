@@ -15,6 +15,7 @@ pub mod async_compat;
 pub mod audit_log_lines;
 pub mod auth;
 pub mod backoff;
+pub mod blind_ops;
 pub mod bootstrap_model;
 pub mod bounds;
 pub mod client_pool;

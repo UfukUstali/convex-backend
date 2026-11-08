@@ -17,6 +17,7 @@ use common::{
         INDEX_BY_TABLE_ID_VIRTUAL_INDEX_DESCRIPTOR,
         TABLE_ID_FIELD_PATH,
     },
+    blind_ops::BlindOps,
     document::{
         PendingDocument,
         PendingDocumentUpdate,
@@ -238,6 +239,15 @@ impl Writes {
         self.updates.is_empty()
     }
 
+    /// Stage a write. `blind_ops` is set for a blind write (`db.stamp` /
+    /// `db.add`), whose `new_document` is a speculative result of applying
+    /// the operations to `old_document`; it must then be the combined
+    /// operations of every blind write to this document in the transaction.
+    ///
+    /// A non-blind write that coalesces onto a staged blind write turns it
+    /// into an ordinary write. That is only correct because every non-blind
+    /// write first reads the document, which pins it to the snapshot the
+    /// speculative document was computed from.
     pub fn update(
         &mut self,
         bootstrap_tables: BootstrapTableIds,
@@ -246,8 +256,21 @@ impl Writes {
         document_id: ResolvedDocumentId,
         old_document: Option<(ResolvedDocument, WriteTimestamp)>,
         new_document: Option<PendingDocument>,
+        blind_ops: Option<BlindOps>,
         limits: &TransactionLimits,
     ) -> anyhow::Result<()> {
+        if blind_ops.is_some() {
+            anyhow::ensure!(
+                old_document.is_some() && new_document.is_some(),
+                "Blind writes must update an existing document"
+            );
+            anyhow::ensure!(
+                self.updates
+                    .get(&document_id)
+                    .is_none_or(|update| update.is_blind()),
+                "Blind write staged onto a non-blind write"
+            );
+        }
         if old_document.is_none() {
             anyhow::ensure!(!self.updates.contains(&document_id), "Duplicate insert");
             self.register_new_id(reads, document_id)?;
@@ -350,12 +373,16 @@ impl Writes {
                 self.new_index_document_ids.remove(&document_id);
             }
         }
-        self.updates
-            .insert(Update(Arc::new(PendingDocumentUpdate::new(
-                document_id,
-                prev,
-                new_document,
-            ))));
+        let update = match (blind_ops, prev, new_document) {
+            (Some(blind_ops), Some(prev), Some(new_document)) => {
+                PendingDocumentUpdate::new_blind(document_id, prev, new_document, blind_ops)
+            },
+            (Some(_), ..) => anyhow::bail!("Blind write without a previous or new document"),
+            (None, prev, new_document) => {
+                PendingDocumentUpdate::new(document_id, prev, new_document)
+            },
+        };
+        self.updates.insert(Update(Arc::new(update)));
 
         Ok(())
     }

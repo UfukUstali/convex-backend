@@ -64,3 +64,25 @@ export const checkCommitTs = mutation({
     return commitTs;
   },
 });
+
+// @snippet start stamp
+// Moves the item to the end of `by_updatedAt` without reading it, so concurrent
+// `touch` calls on the same item don't conflict.
+export const touch = mutation({
+  args: { id: v.id("work") },
+  handler: async (ctx, { id }) => {
+    await ctx.db.stamp("work", id, "updatedAt");
+  },
+});
+// @snippet end stamp
+
+// @snippet start add
+// Counts attempts without reading the item. A missing field counts as zero.
+export const recordAttempt = mutation({
+  args: { id: v.id("work") },
+  handler: async (ctx, { id }) => {
+    await ctx.db.add("work", id, "attempts", 1n);
+    await ctx.db.stamp("work", id, "updatedAt");
+  },
+});
+// @snippet end add

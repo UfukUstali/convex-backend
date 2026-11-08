@@ -31,6 +31,8 @@ use packed_value::{
     PackedValue,
 };
 use pb::common::{
+    blind_field_op::Op as BlindFieldOpKindProto,
+    BlindFieldOp as BlindFieldOpProto,
     DocumentUpdate as DocumentUpdateProto,
     PendingDocument as PendingDocumentProto,
     PendingDocumentUpdate as PendingDocumentUpdateProto,
@@ -68,6 +70,11 @@ use value::{
 };
 
 use crate::{
+    blind_ops::{
+        BlindOps,
+        FieldOp,
+        NumericDelta,
+    },
     floating_point::MAX_EXACT_F64_INT,
     index::{
         IndexKey,
@@ -808,6 +815,12 @@ pub struct PendingDocumentUpdate {
     pub id: ResolvedDocumentId,
     pub old_document: Option<(ResolvedDocument, Timestamp)>,
     pub new_document: Option<PendingDocument>,
+    /// Set for a blind write (`db.stamp` / `db.add`). The transaction recorded
+    /// no read of the document, so `old_document` is only the revision in its
+    /// snapshot and `new_document` is a speculative result of applying these
+    /// operations to it. The committer applies them again to the latest
+    /// committed revision with [`PendingDocumentUpdate::rebase_blind`].
+    pub blind_ops: Option<BlindOps>,
 }
 
 impl From<DocumentUpdateWithPrevTs> for PendingDocumentUpdate {
@@ -816,6 +829,7 @@ impl From<DocumentUpdateWithPrevTs> for PendingDocumentUpdate {
             id: update.id,
             old_document: update.old_document,
             new_document: update.new_document.map(PendingDocument::from),
+            blind_ops: None,
         }
     }
 }
@@ -833,7 +847,79 @@ impl PendingDocumentUpdate {
             id,
             old_document,
             new_document,
+            blind_ops: None,
         }
+    }
+
+    /// A blind write: `new_document` is `blind_ops` applied to `old_document`,
+    /// the revision of the document in the transaction's snapshot.
+    pub fn new_blind(
+        id: ResolvedDocumentId,
+        old_document: (ResolvedDocument, Timestamp),
+        new_document: PendingDocument,
+        blind_ops: BlindOps,
+    ) -> Self {
+        debug_assert_eq!(id, new_document.id());
+        debug_assert!(!blind_ops.is_empty());
+        Self {
+            id,
+            old_document: Some(old_document),
+            new_document: Some(new_document),
+            blind_ops: Some(blind_ops),
+        }
+    }
+
+    pub fn is_blind(&self) -> bool {
+        self.blind_ops.is_some()
+    }
+
+    /// Turn a blind write into an ordinary update of `latest`, the newest
+    /// committed revision of the document at commit time, by applying the
+    /// blind operations to it. `latest` is `None` if the document no longer
+    /// exists, in which case the write is dropped: blind writes never bring
+    /// a document back.
+    ///
+    /// An error means the operations can't be applied to `latest` (a
+    /// concurrent write changed the field's type, an `Int64` overflowed, or
+    /// the document grew too large); the committer turns it into a retriable
+    /// conflict.
+    pub fn rebase_blind(
+        self,
+        latest: Option<(ResolvedDocument, Timestamp)>,
+    ) -> anyhow::Result<Option<PendingDocumentUpdate>> {
+        let blind_ops = self
+            .blind_ops
+            .context("rebase_blind called on a write that isn't blind")?;
+        let Some((latest_document, latest_ts)) = latest else {
+            return Ok(None);
+        };
+        anyhow::ensure!(latest_document.id() == self.id);
+        // Nothing committed since the snapshot: the speculative document is
+        // already the answer.
+        if self
+            .old_document
+            .as_ref()
+            .is_some_and(|(_, ts)| *ts == latest_ts)
+        {
+            return Ok(Some(Self::new(
+                self.id,
+                Some((latest_document, latest_ts)),
+                self.new_document,
+            )));
+        }
+        let latest_body = ConvexValue::Object(latest_document.value().0.clone());
+        let new_body = blind_ops.apply(PendingValue::Concrete(latest_body))?;
+        let new_document =
+            PendingDocument::new(self.id, latest_document.creation_time(), new_body)?;
+        // Blind writes only target user tables.
+        new_document
+            .to_document_with_max_commit_ts()?
+            .check_user_size()?;
+        Ok(Some(Self::new(
+            self.id,
+            Some((latest_document, latest_ts)),
+            Some(new_document),
+        )))
     }
 
     pub fn id(&self) -> ResolvedDocumentId {
@@ -871,6 +957,10 @@ impl PendingDocumentUpdate {
     }
 
     pub fn into_resolved(self) -> anyhow::Result<DocumentUpdateWithPrevTs> {
+        anyhow::ensure!(
+            self.blind_ops.is_none(),
+            "Blind writes must be rebased before they are resolved"
+        );
         Ok(DocumentUpdateWithPrevTs {
             id: self.id,
             old_document: self.old_document,
@@ -884,6 +974,10 @@ impl PendingDocumentUpdate {
     /// Replace each unresolved commit timestamp with `commit_ts`. Concrete
     /// documents are moved through without cloning.
     pub fn resolve(self, commit_ts: Timestamp) -> anyhow::Result<DocumentUpdateWithPrevTs> {
+        anyhow::ensure!(
+            self.blind_ops.is_none(),
+            "Blind writes must be rebased before they are resolved"
+        );
         Ok(DocumentUpdateWithPrevTs {
             id: self.id,
             old_document: self.old_document,
@@ -943,14 +1037,30 @@ impl TryFrom<PendingDocumentUpdate> for PendingDocumentUpdateProto {
             id,
             old_document,
             new_document,
+            blind_ops,
         }: PendingDocumentUpdate,
     ) -> anyhow::Result<Self> {
         let (old_document, old_ts) = old_document.unzip();
+        let blind_ops = blind_ops
+            .iter()
+            .flat_map(BlindOps::iter)
+            .map(|(field, op)| BlindFieldOpProto {
+                field: Some(field.to_string()),
+                op: Some(match op {
+                    FieldOp::Stamp => BlindFieldOpKindProto::Stamp(()),
+                    FieldOp::Add(NumericDelta::Int64(n)) => BlindFieldOpKindProto::AddInt64(*n),
+                    FieldOp::Add(NumericDelta::Float64(n)) => {
+                        BlindFieldOpKindProto::AddFloat64(*n)
+                    },
+                }),
+            })
+            .collect();
         Ok(Self {
             id: Some(id.into()),
             old_document: old_document.map(|d| d.try_into()).transpose()?,
             old_ts: old_ts.map(|ts| ts.into()),
             new_document: new_document.map(|d| d.try_into()).transpose()?,
+            blind_ops,
         })
     }
 }
@@ -964,12 +1074,36 @@ impl TryFrom<PendingDocumentUpdateProto> for PendingDocumentUpdate {
             old_document,
             old_ts,
             new_document,
+            blind_ops,
         }: PendingDocumentUpdateProto,
     ) -> anyhow::Result<Self> {
         let id = id
             .context("Document updates missing document id")?
             .try_into()?;
+        let blind_ops = if blind_ops.is_empty() {
+            None
+        } else {
+            Some(
+                blind_ops
+                    .into_iter()
+                    .map(|BlindFieldOpProto { field, op }| {
+                        let field: FieldName = field.context("Blind op missing field")?.parse()?;
+                        let op = match op.context("Blind op missing op")? {
+                            BlindFieldOpKindProto::Stamp(()) => FieldOp::Stamp,
+                            BlindFieldOpKindProto::AddInt64(n) => {
+                                FieldOp::Add(NumericDelta::Int64(n))
+                            },
+                            BlindFieldOpKindProto::AddFloat64(n) => {
+                                FieldOp::Add(NumericDelta::Float64(n))
+                            },
+                        };
+                        anyhow::Ok((field, op))
+                    })
+                    .collect::<anyhow::Result<BlindOps>>()?,
+            )
+        };
         Ok(Self {
+            blind_ops,
             id,
             old_document: old_document
                 .map(|d| {
